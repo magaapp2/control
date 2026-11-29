@@ -91,8 +91,8 @@ jobs:
 
           APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyiOYTQBYRQ5d1Kv0bp7ODFyT1c8VTfGpAH_ZQt5YHOO_t6HPaVyCaVZRGQ0LrjcQxz/exec"
 
-          SESSION_MIN_MINUTES = 70
-          SESSION_MAX_MINUTES = 130
+          SESSION_MIN_MINUTES = 700
+          SESSION_MAX_MINUTES = 1300
           SESSION_HARD_LIMIT_SECONDS = (SESSION_MAX_MINUTES + 5) * 60
 
           VIEWER_MIN_THRESHOLD = 10
