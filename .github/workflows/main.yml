@@ -92,10 +92,10 @@ jobs:
           APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyiOYTQBYRQ5d1Kv0bp7ODFyT1c8VTfGpAH_ZQt5YHOO_t6HPaVyCaVZRGQ0LrjcQxz/exec"
 
           SESSION_DURATION_HARD_MAX = 350
-          SESSION_DURATION_DEFAULT_MIN = 60
-          SESSION_DURATION_DEFAULT_MAX = 70
+          SESSION_DURATION_DEFAULT_MIN = 120
+          SESSION_DURATION_DEFAULT_MAX = 130
 
-          VIEWER_MIN_THRESHOLD = 0
+          VIEWER_MIN_THRESHOLD = 50
           VIEWER_CHECK_INTERVAL_SECONDS = 60
           VIEWER_KILL_AFTER_SECONDS = 21 * 60
           HEARTBEAT_INTERVAL_SECONDS = 30
@@ -119,8 +119,11 @@ jobs:
           }
 
           def get_access_token():
-              if GLOBAL_REFS.get("access_token"):
-                  return GLOBAL_REFS["access_token"]
+              now = time.time()
+              cached_token = GLOBAL_REFS.get("access_token")
+              token_expiry = GLOBAL_REFS.get("token_expiry", 0)
+              if cached_token and now < token_expiry:
+                  return cached_token
               try:
                   sa_info = json.loads(os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '{}'))
                   if not sa_info:
@@ -133,7 +136,8 @@ jobs:
                   )
                   credentials.refresh(google.auth.transport.requests.Request())
                   GLOBAL_REFS["access_token"] = credentials.token
-                  print("OK: Service account access token obtained")
+                  GLOBAL_REFS["token_expiry"] = now + (45 * 60)
+                  print("OK: Service account access token obtained/refreshed")
                   return credentials.token
               except Exception as e:
                   print(f"ERROR getting access token: {e}")
@@ -576,8 +580,10 @@ jobs:
                   while True:
                       data = get_firebase_data(username)
                       if not data:
-                          print("WARN: Firebase data empty, ending session")
-                          break
+                          print("WARN: Firebase data empty/temporary error, skipping cycle")
+                          if not sleep_interruptible(3, username):
+                              break
+                          continue
 
                       streaming_active = data.get("streaming", False)
                       game_url = data.get("game_url", "")
