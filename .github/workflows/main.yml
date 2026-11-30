@@ -91,6 +91,10 @@ jobs:
 
           APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyiOYTQBYRQ5d1Kv0bp7ODFyT1c8VTfGpAH_ZQt5YHOO_t6HPaVyCaVZRGQ0LrjcQxz/exec"
 
+          SESSION_DURATION_HARD_MAX = 350
+          SESSION_DURATION_DEFAULT_MIN = 60
+          SESSION_DURATION_DEFAULT_MAX = 70
+
           VIEWER_MIN_THRESHOLD = 10
           VIEWER_CHECK_INTERVAL_SECONDS = 60
           VIEWER_KILL_AFTER_SECONDS = 21 * 60
@@ -448,19 +452,39 @@ jobs:
               return None, new_disp
 
           def resolve_session_duration_minutes(initial_data):
-              raw = initial_data.get("session_duration_minutes_override", None)
-              if raw is None:
-                  print("❌ ERROR: session_duration_minutes_override is missing in Firebase — cannot start session without a duration set from the control panel.")
+              raw_min = initial_data.get("session_duration_min", None)
+              raw_max = initial_data.get("session_duration_max", None)
+
+              # إذا لم يوجد أي منهما → استخدم الافتراضي 60–70
+              if raw_min is None and raw_max is None:
+                  val = random.randint(SESSION_DURATION_DEFAULT_MIN, SESSION_DURATION_DEFAULT_MAX)
+                  print(f"ℹ️ No custom range set — using default random duration: {val} minutes (range {SESSION_DURATION_DEFAULT_MIN}–{SESSION_DURATION_DEFAULT_MAX})")
+                  return val
+
+              # إذا وُجد أحدهما فقط → غير صالح
+              if raw_min is None or raw_max is None:
+                  print(f"❌ ERROR: both session_duration_min and session_duration_max must be set together (got min={raw_min}, max={raw_max}).")
                   return None
+
               try:
-                  val = int(float(raw))
+                  min_val = int(float(raw_min))
+                  max_val = int(float(raw_max))
               except Exception as e:
-                  print(f"❌ ERROR: session_duration_minutes_override has invalid value ({raw}): {e} — cannot start session.")
+                  print(f"❌ ERROR: invalid duration range values (min={raw_min}, max={raw_max}): {e}")
                   return None
-              if val < 1:
-                  print(f"❌ ERROR: session_duration_minutes_override must be >= 1 (got {val}) — cannot start session.")
+
+              if min_val < 1:
+                  print(f"❌ ERROR: session_duration_min must be >= 1 (got {min_val}).")
                   return None
-              print(f"✅ Using duration from control panel: {val} minutes")
+              if max_val < min_val:
+                  print(f"❌ ERROR: session_duration_max ({max_val}) must be >= session_duration_min ({min_val}).")
+                  return None
+              if max_val > SESSION_DURATION_HARD_MAX:
+                  print(f"❌ ERROR: session_duration_max ({max_val}) exceeds hard limit {SESSION_DURATION_HARD_MAX}.")
+                  return None
+
+              val = random.randint(min_val, max_val)
+              print(f"✅ Using custom range {min_val}–{max_val} minutes — chosen random duration: {val} minutes")
               return val
 
           def main():
@@ -474,7 +498,7 @@ jobs:
               initial_data_for_duration = get_firebase_data(username) or {}
               session_duration_minutes = resolve_session_duration_minutes(initial_data_for_duration)
               if session_duration_minutes is None:
-                  print("=== Session aborted: no valid duration from control panel ===")
+                  print("=== Session aborted: invalid duration range from control panel ===")
                   try:
                       patch_firebase(username, {"session_active": False, "streaming": False, "viewers_count": 0, "likes_count": 0, "screen_share_active": False})
                   except Exception:
