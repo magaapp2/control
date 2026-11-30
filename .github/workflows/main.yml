@@ -23,7 +23,7 @@ jobs:
   stream:
     name: "👤 ${{ github.event.inputs.email || github.event.inputs.username }}"
     runs-on: ubuntu-22.04
-    timeout-minutes: 140
+    timeout-minutes: 1320
     permissions:
       actions: write
       contents: write
@@ -90,10 +90,6 @@ jobs:
           AUTO_START_DELAY_SECONDS = 5 
 
           APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyiOYTQBYRQ5d1Kv0bp7ODFyT1c8VTfGpAH_ZQt5YHOO_t6HPaVyCaVZRGQ0LrjcQxz/exec"
-
-          SESSION_MIN_MINUTES = 700
-          SESSION_MAX_MINUTES = 1300
-          SESSION_HARD_LIMIT_SECONDS = (SESSION_MAX_MINUTES + 5) * 60
 
           VIEWER_MIN_THRESHOLD = 10
           VIEWER_CHECK_INTERVAL_SECONDS = 60
@@ -451,6 +447,22 @@ jobs:
 
               return None, new_disp
 
+          def resolve_session_duration_minutes(initial_data):
+              raw = initial_data.get("session_duration_minutes_override", None)
+              if raw is None:
+                  print("❌ ERROR: session_duration_minutes_override is missing in Firebase — cannot start session without a duration set from the control panel.")
+                  return None
+              try:
+                  val = int(float(raw))
+              except Exception as e:
+                  print(f"❌ ERROR: session_duration_minutes_override has invalid value ({raw}): {e} — cannot start session.")
+                  return None
+              if val < 1:
+                  print(f"❌ ERROR: session_duration_minutes_override must be >= 1 (got {val}) — cannot start session.")
+                  return None
+              print(f"✅ Using duration from control panel: {val} minutes")
+              return val
+
           def main():
               username = os.environ.get("INPUT_USERNAME")
               if not username:
@@ -459,13 +471,22 @@ jobs:
               print(f"=== Starting session for user: {username} ===")
               GLOBAL_REFS["username"] = username
 
+              initial_data_for_duration = get_firebase_data(username) or {}
+              session_duration_minutes = resolve_session_duration_minutes(initial_data_for_duration)
+              if session_duration_minutes is None:
+                  print("=== Session aborted: no valid duration from control panel ===")
+                  try:
+                      patch_firebase(username, {"session_active": False, "streaming": False, "viewers_count": 0, "likes_count": 0, "screen_share_active": False})
+                  except Exception:
+                      pass
+                  return
+
               patch_firebase(username, {"session_active": True, "screen_share_active": False})
 
               session_loop_start_ts = time.time()
-
-              session_duration_minutes = random.randint(SESSION_MIN_MINUTES, SESSION_MAX_MINUTES)
               session_end_ts = session_loop_start_ts + session_duration_minutes * 60
-              print(f"⏱️ Session duration chosen: {session_duration_minutes} minutes | end at: {int(session_end_ts)}")
+              session_hard_limit_seconds = (session_duration_minutes + 5) * 60
+              print(f"⏱️ Session duration: {session_duration_minutes} minutes | end at: {int(session_end_ts)}")
 
               patch_firebase(username, {
                   "start_time": int(session_loop_start_ts * 1000),
@@ -555,7 +576,7 @@ jobs:
                               print(f"ERROR: orientation switch failed: {e}")
                           continue
 
-                      hard_deadline_ts = session_loop_start_ts + SESSION_HARD_LIMIT_SECONDS
+                      hard_deadline_ts = session_loop_start_ts + session_hard_limit_seconds
 
                       print(f"STATE: session_active={session_active} streaming={streaming_active} screen_share_active={screen_share_active} stream_key={'YES' if stream_key else 'NO'} game_url={'YES' if game_url else 'NO'} orientation={current_orientation} session_end_in_sec={int(session_end_ts - time.time())}")
 
