@@ -381,7 +381,7 @@ jobs:
                   '-use_wallclock_as_timestamps', '1',
                   '-f', 'alsa', '-i', 'default',
                   '-map', '0:v', '-map', '1:a',
-                  '-vf', f'scale={out_w}:{out_h},fps=60',
+                  '-vf', f'scale={out_w}:{out_h},drawbox=x=0:y=0:w=iw:h=ih*0.10:color=black@1.0:t=fill,fps=60',
                   '-af', 'asetpts=PTS+2.0/TB,aresample=async=1000',
                   '-vsync', '1',
                   '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
