@@ -486,4 +486,313 @@ jobs:
                   return None
 
               val = random.randint(min_val, max_val)
-              print
+              print(f"✅ Using custom range {min_val}–{max_val} minutes — chosen random duration: {val} minutes")
+              return val
+
+          def main():
+              username = os.environ.get("INPUT_USERNAME")
+              if not username:
+                  print("ERROR: INPUT_USERNAME is empty")
+                  return
+              print(f"=== Starting session for user: {username} ===")
+              GLOBAL_REFS["username"] = username
+
+              initial_data_for_duration = get_firebase_data(username) or {}
+              session_duration_minutes = resolve_session_duration_minutes(initial_data_for_duration)
+              if session_duration_minutes is None:
+                  print("=== Session aborted: invalid duration range from control panel ===")
+                  try:
+                      patch_firebase(username, {"session_active": False, "streaming": False, "viewers_count": 0, "likes_count": 0, "screen_share_active": False})
+                  except Exception:
+                      pass
+                  return
+
+              patch_firebase(username, {"session_active": True, "screen_share_active": False})
+
+              session_loop_start_ts = time.time()
+              session_end_ts = session_loop_start_ts + session_duration_minutes * 60
+              session_hard_limit_seconds = (session_duration_minutes + 5) * 60
+              print(f"⏱️ Session duration: {session_duration_minutes} minutes | end at: {int(session_end_ts)}")
+
+              patch_firebase(username, {
+                  "start_time": int(session_loop_start_ts * 1000),
+                  "session_duration_minutes": session_duration_minutes,
+                  "session_end_time": int(session_end_ts * 1000),
+                  "viewers_updated_at": int(session_loop_start_ts * 1000),
+                  "viewers_count": 0,
+                  "likes_count": 0
+              })
+
+              sink_name = "Sink1"
+              os.environ['PULSE_SINK'] = sink_name
+              os.environ['DBUS_SESSION_BUS_ADDRESS'] = '/dev/null'
+              os.environ['NOTIFY_SOCKET'] = '/dev/null'
+
+              initial_data = get_firebase_data(username) or {}
+              current_orientation = get_orientation(initial_data)
+              dims = ORIENTATIONS[current_orientation]
+              print(f"📐 Initial orientation: {current_orientation} ({dims['out_w']}x{dims['out_h']})")
+
+              disp = Display(visible=0, size=(dims["xvfb_w"], dims["xvfb_h"]), backend='xvfb')
+              disp.start()
+              GLOBAL_REFS["disp"] = disp
+              os.environ['DISPLAY'] = f":{disp.display}"
+              print(f"OK: Xvfb started on display :{disp.display}")
+
+              try:
+                  xdpy = subprocess.check_output(
+                      ['xdpyinfo', '-display', f":{disp.display}"],
+                      stderr=subprocess.STDOUT, timeout=10
+                  ).decode('utf-8', errors='ignore')
+                  for line in xdpy.split('\n'):
+                      if 'dimensions:' in line or 'depth of root' in line:
+                          print(f"Xvfb: {line.strip()}")
+              except Exception as e:
+                  print(f"WARN: xdpyinfo check failed: {e}")
+
+              subprocess.Popen(['unclutter', '-idle', '0', '-display', f":{disp.display}"])
+
+              opts = build_chrome_options(dims["xvfb_w"], dims["xvfb_h"])
+
+              driver = webdriver.Chrome(options=opts)
+              driver.set_window_size(dims["xvfb_w"], dims["xvfb_h"])
+              print("OK: Chrome started")
+
+              try:
+                  driver.execute_cdp_cmd("Browser.setPermission", {"permission": {"name": "notifications"}, "setting": "denied", "origin": "*"})
+                  driver.execute_cdp_cmd("Page.enable", {})
+              except Exception:
+                  pass
+
+              GLOBAL_REFS["driver"] = driver
+              ffmpeg_proc = None
+              last_url = ""
+              auto_start_done = False
+
+              low_viewer_streak_start = None
+              last_viewer_check_ts = 0
+              last_heartbeat_ts = 0
+              last_auto_click_ts = 0
+
+              try:
+                  while True:
+                      data = get_firebase_data(username)
+                      if not data:
+                          print("WARN: Firebase data empty/temporary error, skipping cycle")
+                          if not sleep_interruptible(3, username):
+                              break
+                          continue
+
+                      streaming_active = data.get("streaming", False)
+                      game_url = data.get("game_url", "")
+                      stream_key = data.get("stream_key", "")
+                      session_active = data.get("session_active", False)
+                      start_time = data.get("start_time", 0)
+                      broadcast_id = data.get("broadcast_id", "")
+                      screen_share_active = data.get("screen_share_active", False)
+
+                      desired_orientation = get_orientation(data)
+                      if desired_orientation != current_orientation:
+                          print(f"🎛️ Orientation change requested: {current_orientation} -> {desired_orientation}")
+                          try:
+                              ffmpeg_proc, disp = restart_capture_for_orientation(username, desired_orientation, sink_name)
+                              current_orientation = desired_orientation
+                              dims = ORIENTATIONS[current_orientation]
+                              auto_start_done = True
+                              last_url = ""
+                          except Exception as e:
+                              print(f"ERROR: orientation switch failed: {e}")
+                          continue
+
+                      hard_deadline_ts = session_loop_start_ts + session_hard_limit_seconds
+
+                      print(f"STATE: session_active={session_active} streaming={streaming_active} screen_share_active={screen_share_active} stream_key={'YES' if stream_key else 'NO'} game_url={'YES' if game_url else 'NO'} orientation={current_orientation} session_end_in_sec={int(session_end_ts - time.time())}")
+
+                      if not session_active:
+                          break
+
+                      now_ts = time.time()
+                      now_sec = int(now_ts)
+
+                      if now_sec - last_auto_click_ts >= AUTO_CLICK_INTERVAL_SECONDS:
+                          last_auto_click_ts = now_sec
+                          click_center_of_screen(dims["xvfb_w"], dims["xvfb_h"])
+
+                      if now_ts >= session_end_ts:
+                          print(f"⏰ Session duration ({session_duration_minutes} min) reached. Stopping stream.")
+                          patch_firebase(username, {"session_active": False, "streaming": False, "viewers_count": 0, "likes_count": 0})
+                          break
+
+                      if now_ts >= hard_deadline_ts:
+                          print("⏰ Session hard limit reached. Stopping stream.")
+                          patch_firebase(username, {"session_active": False, "streaming": False, "viewers_count": 0, "likes_count": 0})
+                          break
+
+                      if session_active and broadcast_id:
+                          if now_sec - last_heartbeat_ts >= HEARTBEAT_INTERVAL_SECONDS:
+                              last_heartbeat_ts = now_sec
+                              try:
+                                  patch_firebase(username, {"viewers_updated_at": int(now_ts * 1000)})
+                              except Exception:
+                                  pass
+
+                      elapsed_since_start = now_sec - int(start_time / 1000) if start_time else 0
+
+                      if (session_active and broadcast_id and start_time):
+                          if now_sec - last_viewer_check_ts >= VIEWER_CHECK_INTERVAL_SECONDS:
+                              last_viewer_check_ts = now_sec
+                              stats = fetch_live_stats(broadcast_id)
+                              if stats is not None:
+                                  viewers = stats["viewers"]
+                                  likes = stats["likes"]
+                                  kill_enabled = elapsed_since_start >= VIEWER_KILL_AFTER_SECONDS
+                                  print(f"[viewer-check] viewers={viewers} likes={likes} threshold={VIEWER_MIN_THRESHOLD} elapsed_min={elapsed_since_start//60} kill_enabled={kill_enabled}")
+
+                                  try:
+                                      patch_firebase(username, {
+                                          "viewers_count": viewers,
+                                          "likes_count": likes
+                                      })
+                                  except Exception as e:
+                                      print(f"WARN: patch_firebase stats failed: {e}")
+
+                                  if kill_enabled:
+                                      if viewers < VIEWER_MIN_THRESHOLD:
+                                          if low_viewer_streak_start is None:
+                                              low_viewer_streak_start = now_sec
+                                              print("[viewer-check] بدأ تتبع مشاهدين قليلين")
+                                          else:
+                                              streak = now_sec - low_viewer_streak_start
+                                              if streak >= VIEWER_CHECK_INTERVAL_SECONDS:
+                                                  print(f"⛔ [viewer-check] مشاهدين < {VIEWER_MIN_THRESHOLD} لمدة {streak}s — إنهاء الجلسة")
+                                                  try:
+                                                      patch_firebase(username, {
+                                                          "session_active": False,
+                                                          "streaming": False,
+                                                          "viewers_count": 0,
+                                                          "likes_count": 0
+                                                      })
+                                                  except Exception as e:
+                                                      print(f"WARN: patch_firebase failed: {e}")
+                                                  break
+                                      else:
+                                          if low_viewer_streak_start is not None:
+                                              print("[viewer-check] عاد المشاهدون للطبيعي — تصفير العداد")
+                                          low_viewer_streak_start = None
+                              else:
+                                  print("[viewer-check] فشل جلب الإحصائيات — تخطي هذه الدورة")
+
+                      if (session_active and not streaming_active and not auto_start_done and start_time and stream_key):
+                          elapsed = (time.time() * 1000) - start_time
+                          if elapsed >= AUTO_START_DELAY_SECONDS * 1000:
+                              patch_firebase(username, {"streaming": True})
+                              streaming_active = True
+                              auto_start_done = True
+
+                      if game_url and game_url != last_url:
+                          try:
+                              if not is_safe_url(game_url):
+                                  print(f"❌ ERROR: Unsafe URL blocked: {game_url}")
+                                  continue
+
+                              try:
+                                  driver = recreate_browser_and_load(game_url, dims["xvfb_w"], dims["xvfb_h"])
+                                  last_url = game_url
+                              except Exception as re_err:
+                                  print(f"WARN: recreate_browser_and_load failed: {re_err} — falling back to driver.get()")
+                                  if GLOBAL_REFS.get("driver") is not None:
+                                      driver = GLOBAL_REFS["driver"]
+                                      try:
+                                          driver.get(game_url)
+                                          last_url = game_url
+                                          print(f"OK (fallback): Loaded game_url via existing driver: {game_url}")
+                                          if not sleep_interruptible(2, username): break
+                                          click_center_of_screen(dims["xvfb_w"], dims["xvfb_h"])
+                                      except Exception as get_err:
+                                          print(f"WARN: fallback driver.get failed: {get_err}")
+                                  else:
+                                      try:
+                                          driver = webdriver.Chrome(options=build_chrome_options(dims["xvfb_w"], dims["xvfb_h"]))
+                                          driver.set_window_size(dims["xvfb_w"], dims["xvfb_h"])
+                                          GLOBAL_REFS["driver"] = driver
+                                          driver.get(game_url)
+                                          last_url = game_url
+                                          print(f"OK (recovery): Created recovery browser and loaded: {game_url}")
+                                      except Exception as rec_err:
+                                          print(f"CRITICAL: Cannot recover browser: {rec_err}")
+
+                          except Exception as e:
+                              print(f"WARN: Failed to load game_url: {e}")
+
+                      if screen_share_active:
+                          if ffmpeg_proc and ffmpeg_proc.poll() is None:
+                              print("⏸️ screen_share_active=true، إيقاف بث اللعبة مؤقتاً")
+                              try: ffmpeg_proc.terminate()
+                              except: pass
+                              ffmpeg_proc = None
+                              GLOBAL_REFS["ffmpeg_proc"] = None
+                      else:
+                          if streaming_active and not ffmpeg_proc and stream_key:
+                              print("▶️ screen_share_active=false، استئناف بث اللعبة")
+                              ffmpeg_proc = start_ffmpeg(
+                                  disp_display=disp.display,
+                                  sink_name=sink_name,
+                                  stream_key=stream_key,
+                                  out_w=dims["out_w"],
+                                  out_h=dims["out_h"],
+                                  xvfb_w=dims["xvfb_w"],
+                                  xvfb_h=dims["xvfb_h"],
+                              )
+
+                      if ffmpeg_proc and ffmpeg_proc.poll() is not None:
+                          print(f"ERROR: FFmpeg exited with code {ffmpeg_proc.returncode}")
+                          ffmpeg_proc = None
+                          GLOBAL_REFS["ffmpeg_proc"] = None
+
+                      if not sleep_interruptible(3, username): break
+
+              except Exception as e:
+                  print(f"ERROR: Main loop exception: {e}")
+              finally:
+                  if ffmpeg_proc:
+                      try: ffmpeg_proc.kill()
+                      except: pass
+                  try: driver.quit()
+                  except: pass
+                  disp.stop()
+                  patch_firebase(username, {"session_active": False, "streaming": False, "viewers_count": 0, "likes_count": 0, "screen_share_active": False})
+                  print("=== Session ended ===")
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+      - name: Run Streaming Script
+        env:
+          ENABLE_STREAM: ${{ env.ENABLE_STREAM }}
+          INPUT_USERNAME: ${{ github.event.inputs.username }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+        run: python main.py
+
+      - name: Cleanup Firebase on Cancel/Timeout
+        if: always()
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          INPUT_USERNAME: ${{ github.event.inputs.username }}
+        run: |
+          python -c "import google.auth, requests" 2>/dev/null || pip install -q requests google-auth
+          python -c "
+          import os, json, requests, urllib.parse, google.auth.transport.requests
+          from google.oauth2 import service_account
+          try:
+              username = os.environ['INPUT_USERNAME']
+              sa_info = json.loads(os.environ['FIREBASE_SERVICE_ACCOUNT_JSON'])
+              creds = service_account.Credentials.from_service_account_info(sa_info, scopes=['https://www.googleapis.com/auth/firebase.database'])
+              creds.refresh(google.auth.transport.requests.Request())
+              url = 'https://control-gitlive-default-rtdb.europe-west1.firebasedatabase.app/control/users/' + urllib.parse.quote(username) + '.json?access_token=' + urllib.parse.quote(creds.token)
+              r = requests.patch(url, json={'session_active': False, 'streaming': False, 'viewers_count': 0, 'likes_count': 0, 'screen_share_active': False}, headers={'Content-Type': 'application/json'}, timeout=10)
+              print('Cleanup HTTP status:', r.status_code)
+          except Exception as e:
+              print('Cleanup failed:', e)
+          "
