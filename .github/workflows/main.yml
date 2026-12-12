@@ -1,4 +1,4 @@
-Name: Stream Session
+name: Stream Session
 
 on:
   workflow_dispatch:
@@ -42,17 +42,12 @@ jobs:
       - name: Install System Dependencies (Fast Cache)
         uses: awalsh128/cache-apt-pkgs-action@latest
         with:
-          packages: xvfb ffmpeg pulseaudio pulseaudio-utils unclutter xdotool curl dbus dbus-x11
-          version: 1.1
+          packages: xvfb ffmpeg pulseaudio unclutter xdotool curl dbus dbus-x11
+          version: 1.0
           execute_install_scripts: true
 
       - name: Setup Chrome & Notifications
         run: |
-          if ! command -v pulseaudio &> /dev/null || ! command -v pactl &> /dev/null; then
-            echo "PulseAudio/pactl not found. Installing..."
-            sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils
-          fi
-
           if ! command -v google-chrome-stable &> /dev/null; then
             echo "Chrome not found. Installing..."
             wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
@@ -63,7 +58,7 @@ jobs:
           fi
 
           pulseaudio -D --exit-idle-time=-1 --disallow-exit || true
-          pactl load-module module-null-sink sink_name=Sink1 || true
+          pactl load-module module-null-sink sink_name=Sink1
 
           mkdir -p ~/.config
           export $(dbus-launch) || true
@@ -79,7 +74,7 @@ jobs:
         run: |
           sudo rm -f /usr/bin/chromedriver
           sudo rm -f /usr/local/bin/chromedriver
-          python3 -m pip install -U urllib3 chardet requests selenium pyvirtualdisplay google-auth
+          pip install -U urllib3 chardet requests selenium pyvirtualdisplay google-auth
 
       - name: Create Python Script
         run: |
@@ -780,7 +775,7 @@ jobs:
           INPUT_USERNAME: ${{ github.event.inputs.username }}
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
-        run: python3 main.py
+        run: python main.py
 
       - name: Cleanup Firebase on Cancel/Timeout
         if: always()
@@ -788,8 +783,7 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           INPUT_USERNAME: ${{ github.event.inputs.username }}
         run: |
-          python3 -m pip install -q requests google-auth || true
-          python3 -c "
+          python -c "
           import os, json, requests, urllib.parse, google.auth.transport.requests
           from google.oauth2 import service_account
           try:
