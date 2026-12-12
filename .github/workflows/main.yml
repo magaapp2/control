@@ -462,4 +462,10 @@ jobs:
 
           def resolve_session_duration_minutes(initial_data):
               raw_min = initial_data.get("session_duration_min", None)
-              raw_max = i
+              raw_max = initial_data.get("session_duration_max", None)
+
+              # إذا لم يوجد أي منهما → استخدم الافتراضي 60–70
+              if raw_min is None and raw_max is None:
+                  val = random.randint(SESSION_DURATION_DEFAULT_MIN, SESSION_DURATION_DEFAULT_MAX)
+                  print(f"ℹ
+EOF
